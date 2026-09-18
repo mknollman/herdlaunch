@@ -1,0 +1,169 @@
+#!/bin/bash
+
+# omarchy:summary=Launch Herdr in a project folder, local or from GitHub
+# omarchy:group=menu
+# omarchy:name=herdr-project
+
+# Picker flow:
+#   1. Lists folders in ~/Work with git sync state, plus "Clone from GitHub…".
+#   2. Cloning lists your GitHub repos, clones into ~/Work/<name>.
+#   3. Launches Herdr rooted in the chosen folder.
+#
+# Multi-machine convention baked in: every launch does a background-safe
+# `git fetch`, shows ahead/behind/dirty state up front, and fast-forward
+# pulls when the tree is clean — so "work from anywhere" means pull
+# cleanly, push when done, never merge-surprise.
+
+set -euo pipefail
+
+WORK="$HOME/Work"
+mkdir -p "$WORK"
+
+notify() {
+  if command -v notify-send &>/dev/null; then
+    notify-send "Herdr Project" "$1"
+  fi
+}
+
+# One-line sync summary for a checkout, e.g. "main · clean · up to date".
+git_state() {
+  local dir="$1" branch="" dirty=0 ahead=0 behind=0 upstream=""
+
+  git -C "$dir" rev-parse --is-inside-work-tree &>/dev/null || {
+    printf 'not a git repo'
+    return
+  }
+
+  branch=$(git -C "$dir" branch --show-current 2>/dev/null \
+    || git -C "$dir" rev-parse --short HEAD 2>/dev/null \
+    || printf 'detached')
+  [[ -n $(git -C "$dir" status --porcelain=v1 2>/dev/null) ]] && dirty=1
+
+  if command -v timeout &>/dev/null; then
+    timeout 15 git -C "$dir" fetch --quiet origin 2>/dev/null || true
+  else
+    git -C "$dir" fetch --quiet origin 2>/dev/null || true
+  fi
+
+  if upstream=$(git -C "$dir" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null); then
+    local counts
+    counts=$(git -C "$dir" rev-list --left-right --count "HEAD...@{u}" 2>/dev/null || printf '0 0')
+    ahead=${counts%%[[:space:]]*}
+    behind=${counts##*[[:space:]]}
+  fi
+
+  local parts=("$branch")
+  if (( dirty )); then parts+=("uncommitted changes"); else parts+=("clean"); fi
+  if [[ -z $upstream ]]; then
+    parts+=("no upstream")
+  else
+    if (( behind > 0 )) && (( ahead > 0 )); then
+      parts+=("↓$behind ↑$ahead — diverged")
+    elif (( behind > 0 )); then
+      parts+=("↓$behind behind — will pull")
+    elif (( ahead > 0 )); then
+      parts+=("↑$ahead ahead — push me")
+    else
+      parts+=("up to date")
+    fi
+  fi
+
+  local IFS=' · '
+  printf '%s' "${parts[*]}"
+}
+
+# Fast-forward pull when safe (clean tree, behind upstream). Never touches
+# dirty trees or diverged branches — those need a human decision.
+maybe_pull() {
+  local dir="$1"
+
+  git -C "$dir" rev-parse --is-inside-work-tree &>/dev/null || return 0
+  [[ -n $(git -C "$dir" status --porcelain=v1 2>/dev/null) ]] && return 0
+  git -C "$dir" rev-parse --abbrev-ref --symbolic-full-name '@{u}' &>/dev/null || return 0
+
+  local counts ahead behind
+  counts=$(git -C "$dir" rev-list --left-right --count "HEAD...@{u}" 2>/dev/null || printf '0 0')
+  ahead=${counts%%[[:space:]]*}
+  behind=${counts##*[[:space:]]}
+
+  if (( behind > 0 )) && (( ahead == 0 )); then
+    if git -C "$dir" pull --ff-only --quiet 2>/dev/null; then
+      notify "Pulled latest in $(basename "$dir") ($behind behind → up to date)"
+    else
+      notify "Pull failed in $(basename "$dir") — launching as-is"
+    fi
+  elif (( behind > 0 )) && (( ahead > 0 )); then
+    notify "$(basename "$dir") has diverged (↓$behind ↑$ahead) — launching as-is, rebase when ready"
+  fi
+}
+
+launch_herdr() {
+  local dir="$1"
+  exec setsid uwsm-app -- xdg-terminal-exec \
+    --app-id=org.omarchy.herdr --dir="$dir" herdr
+}
+
+pick_local() {
+  local options=() d name state
+  while IFS= read -r d; do
+    name=$(basename "$d")
+    state=$(git_state "$d")
+    options+=("	$name	$state")
+  done < <(find "$WORK" -mindepth 1 -maxdepth 1 -type d | sort)
+  options+=("＋	Clone from GitHub…")
+
+  omarchy-menu-select "Herdr project" "${options[@]}" -- --width 800 --height 500
+}
+
+pick_github() {
+  local options=() line name desc
+  while IFS= read -r line; do
+    name=${line%%$'\t'*}
+    desc=${line#*$'\t'}
+    desc=${desc//$'\t'/ }
+    desc=${desc:0:100}
+    if [[ -z $desc ]]; then
+      options+=("	$name")
+    else
+      options+=("	$name	$desc")
+    fi
+  done < <(gh repo list --limit 100 \
+    --json nameWithOwner,description \
+    --jq '.[] | "\(.nameWithOwner)\t\(.description // "")"' | tr -d '\r')
+
+  (( ${#options[@]} > 0 )) || {
+    notify "No GitHub repos found"
+    exit 1
+  }
+
+  omarchy-menu-select "Clone from GitHub" "${options[@]}" -- --width 800 --height 500
+}
+
+selection=$(pick_local) || exit 0
+choice=${selection%%$'\t'*}
+
+if [[ $choice == "Clone from GitHub…" ]]; then
+  selection=$(pick_github) || exit 0
+  choice=${selection%%$'\t'*}
+  repo_name=${choice#*/}
+
+  if [[ -d $WORK/$repo_name ]]; then
+    notify "$repo_name already cloned — launching"
+  else
+    notify "Cloning $choice…"
+    if ! gh repo clone "$choice" "$WORK/$repo_name"; then
+      notify "Clone failed for $choice"
+      exit 1
+    fi
+  fi
+  choice=$repo_name
+fi
+
+target="$WORK/$choice"
+[[ -d $target ]] || {
+  notify "$choice not found in ~/Work"
+  exit 1
+}
+
+maybe_pull "$target"
+launch_herdr "$target"

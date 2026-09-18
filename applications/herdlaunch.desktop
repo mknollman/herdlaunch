@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Name=herdlaunch
+GenericName=Project Launcher
+Comment=Pick a project folder or GitHub repo and open it in Herdr
+Exec=omarchy-menu-herdr-project
+Terminal=false
+Type=Application
+Icon=folder
+StartupNotify=true
+Categories=Development;
+Keywords=herdlaunch;herdr;project;github;clone;terminal;
